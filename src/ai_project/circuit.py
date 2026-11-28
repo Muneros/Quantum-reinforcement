@@ -21,8 +21,8 @@ class QuantumCircuitEnv(gym.Env):
             ("T(1)", qml.T, 1),
             ("CNOT(0,1)", qml.CNOT, [0, 1]),
             ("CNOT(1,0)", qml.CNOT, [1, 0]),
-            ("RY+(0)", lambda wires: qml.RY(angle, wires=wires), 0),
-            ("RY-(0)", lambda wires: qml.RY(-angle, wires=wires), 0),
+            #("RY+(0)", lambda wires: qml.RY(angle, wires=wires), 0),
+            #("RY-(0)", lambda wires: qml.RY(-angle, wires=wires), 0),
             ("RY+(1)", lambda wires: qml.RY(angle, wires=wires), 1),
             ("RY-(1)", lambda wires: qml.RY(-angle, wires=wires), 1),
         ]
