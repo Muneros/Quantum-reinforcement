@@ -1,0 +1,23 @@
+[project]
+name = "ai-project"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "Muneros", email = "szymon_k@interia.eu" }
+]
+requires-python = ">=3.10"
+dependencies = [
+    "gymnasium>=1.4.0",
+    "matplotlib>=3.10.9",
+    "numpy>=2.2.6",
+    "pennylane>=0.42.3",
+    "torch-directml>=0.2.5.dev240914",
+]
+
+[project.scripts]
+ai-project = "ai_project:main"
+
+[build-system]
+requires = ["uv_build>=0.13.10,<0.14.0"]
+build-backend = "uv_build"
