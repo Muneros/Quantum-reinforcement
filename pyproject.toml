@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "Add your description here"
 readme = "README.md"
 authors = [
-    { name = "Muneros", email = "szymon_k@interia.eu" }
+    { name = "Szymon Kowalski", email = "szymon_k@interia.eu" }
 ]
 requires-python = ">=3.10"
 dependencies = [
@@ -12,6 +12,9 @@ dependencies = [
     "matplotlib>=3.10.9",
     "numpy>=2.2.6",
     "pennylane>=0.42.3",
+    "qiskit>=2.6.2",
+    "qiskit-aer>=0.17.2",
+    "spaces>=0.53.0",
     "torch-directml>=0.2.5.dev240914",
 ]
 
