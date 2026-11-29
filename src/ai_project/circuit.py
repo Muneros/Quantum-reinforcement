@@ -9,7 +9,7 @@ class QuantumCircuitEnv:
         self.target_state /= np.linalg.norm(self.target_state)
         self.max_steps = max_steps
 
-        # 14 symmetric actions: Clifford + T/T† + P(±π/8)
+        # [UPDATED] Actions — expanded from 12 gates (with RY±) to 14 symmetric gates: Clifford + T/T† + P(±π/8)
         self.actions = [
             ("H(0)", lambda: qml.Hadamard(wires=0)),
             ("H(1)", lambda: qml.Hadamard(wires=1)),
@@ -27,7 +27,9 @@ class QuantumCircuitEnv:
             ("CNOT(1,0)", lambda: qml.CNOT(wires=[1, 0])),
         ]
 
-        # Pre-compute stacked (14, 4, 4) unitary tensor for vectorized NumPy ops
+       #No longer works on gymnasium, rather numpy computation for faster computation
+
+        # Pre-compute stacked (14, 4, 4) unitary tensor for fast vectorized NumPy ops (replaces running QNode every step)
         self.gate_matrices = np.stack(
             [
                 np.array(qml.matrix(gate_fn(), wire_order=[0, 1]), dtype=np.complex128)
@@ -36,25 +38,25 @@ class QuantumCircuitEnv:
             axis=0,
         )
 
-        # Map every gate index to its exact inverse (blocks H->H, T->Tdg, P8->P8dg, etc.)
+        # Map gates to their inverses
         self.inverse_of = {
-            0: 0,   # H(0)
-            1: 1,   # H(1)
-            2: 2,   # X(0)
-            3: 3,   # X(1)
-            4: 6,   # T(0) <-> Tdg(0)
+            0: 0,    # H(0)
+            1: 1,    # H(1)
+            2: 2,    # X(0)
+            3: 3,    # X(1)
+            4: 6,    # T(0) <-> Tdg(0)
             6: 4,
-            5: 7,   # T(1) <-> Tdg(1)
+            5: 7,    # T(1) <-> Tdg(1)
             7: 5,
-            8: 10,  # P8(0) <-> P8dg(0)
+            8: 10,   # P8(0) <-> P8dg(0)
             10: 8,
-            9: 11,  # P8(1) <-> P8dg(1)
+            9: 11,   # P8(1) <-> P8dg(1)
             11: 9,
-            12: 12, # CNOT(0,1)
-            13: 13, # CNOT(1,0)
+            12: 12,  # CNOT(0,1)
+            13: 13,  # CNOT(1,0)
         }
 
-        # Kept strictly for visualization (e.g., qml.draw_mpl(env.circuit))
+        #Kept for visualizations
         self.dev = qml.device("default.qubit", wires=self.n_qubits)
 
         @qml.qnode(self.dev)
@@ -65,19 +67,25 @@ class QuantumCircuitEnv:
 
         self.circuit = _circuit
         self.reset()
+    #Staticmethod since it doesn't need self - lets beam search normalize any candidate state without messing with env.state 
+    @staticmethod
+    def canonical_obs(state):
+       
+        nz = np.flatnonzero(np.abs(state) > 1e-4)
+        idx = int(nz[0]) if len(nz) > 0 else 0
+        canonical = state * np.exp(-1j * np.angle(state[idx]))
+        #  2 qubits -> 4 real, 4 imaginary floats for PyTorch
+        return np.concatenate([canonical.real, canonical.imag]).astype(np.float32)
 
     def _get_obs(self):
-        # Strip global phase so physically identical states share the same observation
-        idx = np.argmax(np.abs(self.state))
-        phase = np.angle(self.state[idx])
-        canonical = self.state * np.exp(-1j * phase)
-        return np.concatenate([canonical.real, canonical.imag]).astype(np.float32)
+        # Make the complex state into real floats for PyTorch (now canonicalized first)
+        return self.canonical_obs(self.state)
 
     def _compute_fidelity(self, state):
         return float(np.abs(np.vdot(self.target_state, state)) ** 2)
 
+    # Vectorized mask blocking useless moves
     def get_valid_action_mask(self):
-        """Vectorized mask blocking no-ops, global-phase-only moves, and instant inverses."""
         candidates = self.gate_matrices @ self.state
         overlaps = np.abs(candidates @ self.state.conj())
         mask = overlaps < (1.0 - 1e-6)
@@ -90,6 +98,7 @@ class QuantumCircuitEnv:
             mask[:] = True
         return mask
 
+    # eset after episode and get fidelity so it can be later subtracted for future rewards - meaning the model will not want to stall
     def reset(self):
         self.gate_sequence = []
         self.state = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.complex128)
@@ -99,19 +108,25 @@ class QuantumCircuitEnv:
             "action_mask": self.get_valid_action_mask(),
         }
 
+    # Step in episode
     def step(self, action):
         self.gate_sequence.append(action)
+
+        #Run and update (
         self.state = self.gate_matrices[action] @ self.state
         fidelity = self._compute_fidelity(self.state)
 
+        #Rewards: linear progress minus step penalty
         reward = (fidelity - self.prev_fidelity) - 0.02
 
+        #  Check stopping conditions
         terminated = False
-        if fidelity >= 0.99:
-            reward += 10.0
+        if fidelity >= 0.99:  # Goal reached
+            #Big bonus for fidelity reached
+            reward += 10.0 + 0.2 * (self.max_steps - len(self.gate_sequence))
             terminated = True
 
-        truncated = len(self.gate_sequence) >= self.max_steps
+        truncated = len(self.gate_sequence) >= self.max_steps  # Step limit 
         self.prev_fidelity = fidelity
 
         return (
