@@ -1,92 +1,126 @@
-import gymnasium as gym
-from gymnasium import spaces
 import numpy as np
 import pennylane as qml
 
-#Class for the enviroment with ability to choose a gate for each step
-class QuantumCircuitEnv(gym.Env):
-    def __init__(self, target_state, max_steps=10):
-        super().__init__()
-        self.n_qubits = 2
-        self.target_state = np.array(target_state, dtype=complex)
-        self.max_steps = max_steps
-        angle = np.pi / 8
-        #Actions
-        self.actions = [
-            ("H(0)", qml.Hadamard, 0),
-            ("H(1)", qml.Hadamard, 1),
-            ("X(0)", qml.PauliX, 0),
-            ("X(1)", qml.PauliX, 1),
-            ("T(0)", qml.T, 0),
-            ("T(1)", qml.T, 1),
-            ("CNOT(0,1)", qml.CNOT, [0, 1]),
-            ("CNOT(1,0)", qml.CNOT, [1, 0]),
-            #("RY+(0)", lambda wires: qml.RY(angle, wires=wires), 0),
-            #("RY-(0)", lambda wires: qml.RY(-angle, wires=wires), 0),
-            ("RY+(1)", lambda wires: qml.RY(angle, wires=wires), 1),
-            ("RY-(1)", lambda wires: qml.RY(-angle, wires=wires), 1),
-        ]
-        #Choose one action out of the possible ones
-        self.action_space = spaces.Discrete(len(self.actions))
 
-        #2 qubits - 4 real 4 imaginary observations
-        self.observation_space = spaces.Box(
-            low=-1.0, high=1.0, shape=(2 * (2**self.n_qubits),), dtype=np.float32
+class QuantumCircuitEnv:
+    def __init__(self, target_state, max_steps=18):
+        self.n_qubits = 2
+        self.target_state = np.array(target_state, dtype=np.complex128)
+        self.target_state /= np.linalg.norm(self.target_state)
+        self.max_steps = max_steps
+
+        # 14 symmetric actions: Clifford + T/T† + P(±π/8)
+        self.actions = [
+            ("H(0)", lambda: qml.Hadamard(wires=0)),
+            ("H(1)", lambda: qml.Hadamard(wires=1)),
+            ("X(0)", lambda: qml.PauliX(wires=0)),
+            ("X(1)", lambda: qml.PauliX(wires=1)),
+            ("T(0)", lambda: qml.T(wires=0)),
+            ("T(1)", lambda: qml.T(wires=1)),
+            ("Tdg(0)", lambda: qml.adjoint(qml.T)(wires=0)),
+            ("Tdg(1)", lambda: qml.adjoint(qml.T)(wires=1)),
+            ("P8(0)", lambda: qml.PhaseShift(np.pi / 8, wires=0)),
+            ("P8(1)", lambda: qml.PhaseShift(np.pi / 8, wires=1)),
+            ("P8dg(0)", lambda: qml.PhaseShift(-np.pi / 8, wires=0)),
+            ("P8dg(1)", lambda: qml.PhaseShift(-np.pi / 8, wires=1)),
+            ("CNOT(0,1)", lambda: qml.CNOT(wires=[0, 1])),
+            ("CNOT(1,0)", lambda: qml.CNOT(wires=[1, 0])),
+        ]
+
+        # Pre-compute stacked (14, 4, 4) unitary tensor for vectorized NumPy ops
+        self.gate_matrices = np.stack(
+            [
+                np.array(qml.matrix(gate_fn(), wire_order=[0, 1]), dtype=np.complex128)
+                for _, gate_fn in self.actions
+            ],
+            axis=0,
         )
 
-        #Sumulation circuit
+        # Map every gate index to its exact inverse (blocks H->H, T->Tdg, P8->P8dg, etc.)
+        self.inverse_of = {
+            0: 0,   # H(0)
+            1: 1,   # H(1)
+            2: 2,   # X(0)
+            3: 3,   # X(1)
+            4: 6,   # T(0) <-> Tdg(0)
+            6: 4,
+            5: 7,   # T(1) <-> Tdg(1)
+            7: 5,
+            8: 10,  # P8(0) <-> P8dg(0)
+            10: 8,
+            9: 11,  # P8(1) <-> P8dg(1)
+            11: 9,
+            12: 12, # CNOT(0,1)
+            13: 13, # CNOT(1,0)
+        }
+
+        # Kept strictly for visualization (e.g., qml.draw_mpl(env.circuit))
         self.dev = qml.device("default.qubit", wires=self.n_qubits)
-        #Simulate circuit/state for the circuit so far
+
         @qml.qnode(self.dev)
-        def circuit(gate_indices):
+        def _circuit(gate_indices):
             for idx in gate_indices:
-                _, gate_fn, wires = self.actions[idx]
-                gate_fn(wires=wires)
+                self.actions[idx][1]()
             return qml.state()
 
-        self.circuit = circuit
+        self.circuit = _circuit
+        self.reset()
+
+    def _get_obs(self):
+        # Strip global phase so physically identical states share the same observation
+        idx = np.argmax(np.abs(self.state))
+        phase = np.angle(self.state[idx])
+        canonical = self.state * np.exp(-1j * phase)
+        return np.concatenate([canonical.real, canonical.imag]).astype(np.float32)
+
+    def _compute_fidelity(self, state):
+        return float(np.abs(np.vdot(self.target_state, state)) ** 2)
+
+    def get_valid_action_mask(self):
+        """Vectorized mask blocking no-ops, global-phase-only moves, and instant inverses."""
+        candidates = self.gate_matrices @ self.state
+        overlaps = np.abs(candidates @ self.state.conj())
+        mask = overlaps < (1.0 - 1e-6)
+
+        if self.gate_sequence:
+            prev_action = self.gate_sequence[-1]
+            mask[self.inverse_of[prev_action]] = False
+
+        if not mask.any():
+            mask[:] = True
+        return mask
+
+    def reset(self):
         self.gate_sequence = []
-        self.steps = 0
+        self.state = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.complex128)
+        self.prev_fidelity = self._compute_fidelity(self.state)
+        return self._get_obs(), {
+            "fidelity": self.prev_fidelity,
+            "action_mask": self.get_valid_action_mask(),
+        }
 
-    def _get_obs(self, state):
-        #Make the complex state into real floats for pytorch
-        return np.concatenate([state.real, state.imag]).astype(np.float32)
-    #Reset after episode and get fidelity so it can be later subtracted for future rewards - meaning the model will not want to stall
-    def reset(self, seed=None, options=None):
-            super().reset(seed=seed)
-            self.gate_sequence = []
-            self.steps = 0
-
-            
-            state = self.circuit(self.gate_sequence)
-            
-            self.prev_fidelity = float(np.abs(np.vdot(self.target_state, state)) ** 2)
-
-            return self._get_obs(state), {}
-    #step in episode
     def step(self, action):
         self.gate_sequence.append(action)
-        self.steps += 1
+        self.state = self.gate_matrices[action] @ self.state
+        fidelity = self._compute_fidelity(self.state)
 
-        #run and update 
-        state = self.circuit(self.gate_sequence)
-        fidelity = float(np.abs(np.vdot(self.target_state, state)) ** 2)
-        #Nonlinear Fidelity so the harder steps are rewarded more
-        shaped_fid = fidelity ** 2
-        prev_shaped_fid = self.prev_fidelity ** 2
+        reward = (fidelity - self.prev_fidelity) - 0.02
 
-        # Check stopping conditions
-        terminated = fidelity >= 0.99          # Goal reached
-        truncated = self.steps >= self.max_steps  # Step limit
+        terminated = False
+        if fidelity >= 0.99:
+            reward += 10.0
+            terminated = True
 
-        #rewards
-        reward = (shaped_fid - prev_shaped_fid) - 0.02
+        truncated = len(self.gate_sequence) >= self.max_steps
         self.prev_fidelity = fidelity
-        if terminated:
-            reward += 5.0
-    
-        info = {"fidelity": fidelity, "gate": self.actions[action][0]}
-        return self._get_obs(state), reward, terminated, truncated, info
 
-
-
+        return (
+            self._get_obs(),
+            reward,
+            terminated,
+            truncated,
+            {
+                "fidelity": fidelity,
+                "action_mask": self.get_valid_action_mask(),
+            },
+        )
